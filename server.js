@@ -614,16 +614,50 @@ app.post('/api/universal-download', async (req, res) => {
       body: JSON.stringify({ url: cleanUrl })
     });
 
-    const data = await apiRes.json();
+ const data = await apiRes.json();
     const medias = Array.isArray(data.medias) ? data.medias : [];
+    const ytId = extractYouTubeId(cleanUrl);
 
-    const filtered = medias.filter((m) => {
-      if (!m || !m.url) return false;
-      const isAudio = m.type === 'audio' || /mp3|m4a|audio/i.test(m.extension || m.quality || '');
-      return mode === 'audio' ? isAudio : !isAudio;
-    });
+    let chosen = [];
 
-    const chosen = filtered.length > 0 ? filtered : medias.filter((m) => m && m.url);
+    if (mode === 'audio') {
+      chosen = medias.filter(
+        (m) => m && m.url && (m.type === 'audio' || /mp3|m4a|audio/i.test(m.extension || m.quality || ''))
+      );
+    } else {
+      const videoWithAudioFilter = (m) => {
+        if (!m || !m.url) return false;
+        const isAudioOnly = m.type === 'audio' || /mp3|m4a|audio/i.test(m.extension || '');
+        if (isAudioOnly) return false;
+        // Bina audio (muted) wale YouTube DASH streams ko exclude karein
+        if (m.is_audio === false || m.hasAudio === false || m.mute === true || m.no_audio === true) return false;
+        if ('audioQuality' in m && !m.audioQuality) return false;
+        if (/no[-_\s]?audio|without[-_\s]?audio|video[-_\s]?only|mute/i.test(String(m.quality || m.formatNote || ''))) {
+          return false;
+        }
+        return true;
+      };
+
+      const muxedVideos = medias.filter(videoWithAudioFilter).sort((a, b) => {
+        const aMp4 = (a.extension || '').toLowerCase() === 'mp4' ? 1 : 0;
+        const bMp4 = (b.extension || '').toLowerCase() === 'mp4' ? 1 : 0;
+        return bMp4 - aMp4;
+      });
+
+      if (muxedVideos.length > 0) {
+        chosen = muxedVideos;
+      } else if (ytId) {
+        // Backup: Agar RapidAPI mein sirf muted stream mile toh Invidious/Piped se audio+video stream nikalein
+        const ytFallback = await extractYouTubeUnblocked(ytId, 'video');
+        if (ytFallback && ytFallback.items && ytFallback.items.length > 0) {
+          return res.json(ytFallback);
+        }
+      }
+
+      if (chosen.length === 0) {
+        chosen = medias.filter((m) => m && m.url && m.type !== 'audio');
+      }
+    }
 
     if (chosen.length === 0) {
       return res.status(400).json({

@@ -3350,17 +3350,15 @@ async function startUniversalDownload() {
       thumbImg.classList.add('hidden');
     }
 
-    if (btnList) {
+  if (btnList) {
       data.items.forEach((item) => {
         const a = document.createElement('a');
-        const targetUrl = item.useDirectOnly ? item.directUrl : (item.proxyUrl || item.directUrl);
+        const rawTarget = item.proxyUrl || item.directUrl;
+        const targetUrl = item.useDirectOnly
+          ? `/api/proxy-download?url=${encodeURIComponent(rawTarget)}&filename=${encodeURIComponent(item.filename || 'video.mp4')}`
+          : rawTarget;
         a.href = targetUrl;
-        if (item.useDirectOnly) {
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-        } else {
-          a.setAttribute('download', item.filename || 'download');
-        }
+        a.setAttribute('download', item.filename || 'download');
         a.className =
           'px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm flex items-center justify-center gap-2 transition shadow-lg';
         a.textContent = item.label || 'Download Now';

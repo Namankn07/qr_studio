@@ -585,19 +585,20 @@ app.post('/api/universal-download', async (req, res) => {
     if (/\.(mp4|webm|mov|mp3|m4a|wav|pdf|jpg|jpeg|png|webp|zip)(\?.*)?$/i.test(cleanUrl)) {
       const extMatch = cleanUrl.match(/\.([a-z0-9]+)(?:\?.*)?$/i);
       const ext = extMatch ? extMatch[1].toLowerCase() : 'file';
+      const fname = `download_${Date.now()}.${ext}`;
       return res.json({
         platform: 'Direct File',
         title: `Direct ${ext.toUpperCase()} File`,
         items: [{
           label: `Download ${ext.toUpperCase()} File`,
-          filename: `download_${Date.now()}.${ext}`,
-          directUrl: cleanUrl,
-          useDirectOnly: true
+          filename: fname,
+          proxyUrl: `/api/proxy-download?url=${encodeURIComponent(cleanUrl)}&filename=${encodeURIComponent(fname)}`,
+          directUrl: cleanUrl
         }]
       });
     }
 
-    // 2. RapidAPI Universal Extractor (YouTube, Instagram, Facebook, X, Pinterest)
+    // 2. RapidAPI Universal Extractor
     const rapidKey = process.env.RAPIDAPI_KEY;
     if (!rapidKey) {
       return res.status(500).json({
@@ -615,13 +616,12 @@ app.post('/api/universal-download', async (req, res) => {
       body: JSON.stringify({ url: cleanUrl })
     });
 
- const data = await apiRes.json();
+    const data = await apiRes.json();
     const medias = Array.isArray(data.medias) ? data.medias : [];
     const ytId = extractYouTubeId(cleanUrl);
     const safeTitle = (data.title || 'Media Ready to Download').slice(0, 120);
     const baseFile = safeTitle.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 40) || 'qr_studio_media';
 
-    // Helper: Check karein ki stream mein audio hai ya silent (video-only) hai
     const isAudioStream = (m) =>
       m && m.url && (m.type === 'audio' || /mp3|m4a|audio/i.test(m.extension || m.quality || ''));
 
@@ -635,7 +635,6 @@ app.post('/api/universal-download', async (req, res) => {
       if (/no[-_\s]?audio|without[-_\s]?audio|video[-_\s]?only|mute/i.test(String(m.quality || m.formatNote || ''))) {
         return false;
       }
-      // YouTube googlevideo URLs mein sirf itag 18, 22, 17, 36, 43 mein hi audio hota hai
       if (m.url.includes('googlevideo.com')) {
         const itagMatch = m.url.match(/[?&]itag=(\d+)/);
         if (itagMatch && !['18', '22', '17', '36', '43'].includes(itagMatch[1])) {
@@ -659,22 +658,23 @@ app.post('/api/universal-download', async (req, res) => {
       const items = audios.slice(0, 2).map((m, idx) => {
         const ext = m.extension || 'm4a';
         const q = m.quality ? ` (${m.quality})` : '';
+        const fname = `${baseFile}_audio_${idx + 1}.${ext}`;
         return {
           label: `Download Audio${q} ${ext.toUpperCase()}`,
-          filename: `${baseFile}_audio_${idx + 1}.${ext}`,
-          directUrl: m.url,
-          useDirectOnly: true,
+          filename: fname,
+          proxyUrl: `/api/proxy-download?url=${encodeURIComponent(m.url)}&filename=${encodeURIComponent(fname)}`,
+          directUrl: m.url
         };
       });
       return res.json({
         platform: data.source || 'Social Media',
         title: safeTitle,
         thumbnail: data.thumbnail || '',
-        items,
+        items
       });
     }
 
-    // Video Mode: Pehle muxed (audio+video) streams nikalein
+    // Video Mode
     const muxedVideos = medias.filter(hasEmbeddedAudio).sort((a, b) => {
       const aMp4 = (a.extension || '').toLowerCase() === 'mp4' ? 1 : 0;
       const bMp4 = (b.extension || '').toLowerCase() === 'mp4' ? 1 : 0;
@@ -691,7 +691,7 @@ app.post('/api/universal-download', async (req, res) => {
 
     const items = [];
 
-    // Option 1: Agar HD silent video + alag audio stream dono hain, to FFmpeg se merge karke AAC audio ke saath dein
+    // Option 1: HD Merge (FFmpeg + yt-dlp fallback ke saath)
     if (videoOnlyStreams.length > 0 && audioStreams.length > 0 && ffmpegPath) {
       const bestV = videoOnlyStreams[0];
       const bestA = audioStreams[0];
@@ -700,23 +700,24 @@ app.post('/api/universal-download', async (req, res) => {
       items.push({
         label: `Download Video${qLabel} MP4`,
         filename: fname,
-        proxyUrl: `/api/merge-av?v=${encodeURIComponent(bestV.url)}&a=${encodeURIComponent(bestA.url)}&filename=${encodeURIComponent(fname)}`,
+        proxyUrl: `/api/merge-av?v=${encodeURIComponent(bestV.url)}&a=${encodeURIComponent(bestA.url)}&pageUrl=${encodeURIComponent(cleanUrl)}&filename=${encodeURIComponent(fname)}`
       });
     }
 
-    // Option 2: Ready muxed videos (jinme pehle se audio hai)
+    // Option 2: Ready muxed videos (Resumable Proxy ke through)
     muxedVideos.slice(0, 2).forEach((m, idx) => {
       const ext = m.extension || 'mp4';
       const q = m.quality ? ` (${m.quality})` : '';
+      const fname = `${baseFile}_${idx + 1}.${ext}`;
       items.push({
         label: `Download Video${q} ${ext.toUpperCase()}`,
-        filename: `${baseFile}_${idx + 1}.${ext}`,
-        directUrl: m.url,
-        useDirectOnly: true,
+        filename: fname,
+        proxyUrl: `/api/proxy-download?url=${encodeURIComponent(m.url)}&filename=${encodeURIComponent(fname)}`,
+        directUrl: m.url
       });
     });
 
-    // Option 3: YouTube fallback agar abhi bhi koi audio+video item nahi mila
+    // Option 3: YouTube Unblocked Fallback
     if (items.length === 0 && ytId) {
       const ytFallback = await extractYouTubeUnblocked(ytId, 'video');
       if (ytFallback && ytFallback.items && ytFallback.items.length > 0) {
@@ -726,7 +727,7 @@ app.post('/api/universal-download', async (req, res) => {
 
     if (items.length === 0) {
       return res.status(400).json({
-        error: 'Could not extract video with audio from this link. Make sure the video is public.',
+        error: 'Could not extract video with audio from this link. Make sure the video is public.'
       });
     }
 
@@ -734,59 +735,120 @@ app.post('/api/universal-download', async (req, res) => {
       platform: data.source || 'Social Media',
       title: safeTitle,
       thumbnail: data.thumbnail || '',
-      items,
+      items
     });
   } catch (err) {
     return res.status(500).json({ error: 'Server extraction error. Please try again.' });
   }
 });
 
-// FFmpeg Audio + Video Merger (Silent HD video aur audio ko AAC sound ke saath jodta hai)
-app.get('/api/merge-av', (req, res) => {
+// FFmpeg Audio + Video Merger (Reconnect + yt-dlp Fallback ke saath)
+app.get('/api/merge-av', async (req, res) => {
   const videoUrl = String(req.query.v || '').trim();
   const audioUrl = String(req.query.a || '').trim();
+  const pageUrl = String(req.query.pageUrl || '').trim();
   const safeFilename = String(req.query.filename || 'youtube_video.mp4').replace(/[^a-zA-Z0-9._-]/g, '_');
 
-  if (!ffmpegPath || !/^https:\/\//i.test(videoUrl) || !/^https:\/\//i.test(audioUrl)) {
-    return res.status(400).send('Invalid media streams');
-  }
-
-  try {
-    const vHost = new URL(videoUrl).hostname;
-    const aHost = new URL(audioUrl).hostname;
-    if (isBlockedHost(vHost) || isBlockedHost(aHost)) {
-      return res.status(403).send('Blocked host');
-    }
-  } catch (e) {
-    return res.status(400).send('Invalid stream URL');
+  if (!ffmpegPath) {
+    return res.status(500).send('FFmpeg unavailable');
   }
 
   const tempOut = path.join(os.tmpdir(), `mux_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp4`);
-  const ffArgs = [
-    '-y',
-    '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
-    '-i', videoUrl,
-    '-i', audioUrl,
-    '-c:v', 'copy',
-    '-c:a', 'aac',
-    '-b:a', '192k',
-    '-movflags', '+faststart',
-    tempOut,
-  ];
+  const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-  execFile(ffmpegPath, ffArgs, { timeout: 120000, maxBuffer: 10 * 1024 * 1024 }, (err) => {
-    if (err || !fs.existsSync(tempOut)) {
-      fs.unlink(tempOut, () => {});
-      if (!res.headersSent) return res.status(500).send('Audio-Video merge failed');
+  const sendMergedFile = () => {
+    if (!fs.existsSync(tempOut)) {
+      if (!res.headersSent) return res.status(500).send('Merged file missing');
       return;
     }
+    // res.download natively HTTP Range (Pause/Resume) support karta hai
     res.download(tempOut, safeFilename, () => {
       fs.unlink(tempOut, () => {});
     });
-  });
+  };
+
+  const runYtDlpFallback = async () => {
+    if (!pageUrl || !/^https?:\/\//i.test(pageUrl)) {
+      if (!res.headersSent) return res.status(500).send('Download failed');
+      return;
+    }
+    const binPath = await ensureYtDlpBinary();
+    if (!binPath) {
+      if (!res.headersSent) return res.status(500).send('Downloader engine unavailable');
+      return;
+    }
+
+    const ytArgs = [
+      '--no-warnings',
+      '--no-playlist',
+      '--no-check-certificates',
+      '--geo-bypass',
+      '--ffmpeg-location', ffmpegPath,
+      '-f', 'bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best',
+      '--merge-output-format', 'mp4',
+      '--postprocessor-args', 'ffmpeg:-c:v copy -c:a aac -b:a 192k -movflags +faststart',
+      '-o', tempOut,
+      pageUrl
+    ];
+
+    if (process.env.YT_COOKIES) {
+      const cookiePath = path.join(os.tmpdir(), 'yt_cookies.txt');
+      fs.writeFileSync(cookiePath, process.env.YT_COOKIES.replace(/\\n/g, '\n'));
+      ytArgs.unshift('--cookies', cookiePath);
+    }
+
+    execFile(binPath, ytArgs, { timeout: 120000, maxBuffer: 15 * 1024 * 1024 }, (ytErr) => {
+      if (ytErr || !fs.existsSync(tempOut)) {
+        fs.unlink(tempOut, () => {});
+        if (!res.headersSent) return res.status(500).send('Video download failed. Try again.');
+        return;
+      }
+      sendMergedFile();
+    });
+  };
+
+  if (/^https:\/\//i.test(videoUrl) && /^https:\/\//i.test(audioUrl)) {
+    try {
+      const vHost = new URL(videoUrl).hostname;
+      const aHost = new URL(audioUrl).hostname;
+      if (isBlockedHost(vHost) || isBlockedHost(aHost)) {
+        return res.status(403).send('Blocked host');
+      }
+    } catch (e) {
+      return res.status(400).send('Invalid stream URL');
+    }
+
+    const ffArgs = [
+      '-y',
+      '-user_agent', ua,
+      '-headers', 'Referer: https://www.youtube.com/\r\nOrigin: https://www.youtube.com\r\n',
+      '-reconnect', '1',
+      '-reconnect_streamed', '1',
+      '-reconnect_delay_max', '5',
+      '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
+      '-i', videoUrl,
+      '-i', audioUrl,
+      '-c:v', 'copy',
+      '-c:a', 'aac',
+      '-b:a', '192k',
+      '-movflags', '+faststart',
+      tempOut
+    ];
+
+    execFile(ffmpegPath, ffArgs, { timeout: 90000, maxBuffer: 10 * 1024 * 1024 }, (err) => {
+      if (!err && fs.existsSync(tempOut) && fs.statSync(tempOut).size > 10000) {
+        return sendMergedFile();
+      }
+      fs.unlink(tempOut, () => {});
+      // Agar RapidAPI stream IP-locked (403) nikle to automatically yt-dlp se download karein
+      runYtDlpFallback();
+    });
+  } else {
+    runYtDlpFallback();
+  }
 });
 
-// Zero-Storage Direct Stream Proxy (Streams directly to user's Downloads folder)
+// Resumable Stream Proxy (HTTP Range / 206 Partial Content Support - Never Fails on Pause/Resume)
 app.get('/api/proxy-download', (req, res) => {
   const targetUrl = String(req.query.url || '').trim();
   const safeFilename = String(req.query.filename || 'qr_studio_video.mp4').replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -808,41 +870,62 @@ app.get('/api/proxy-download', (req, res) => {
     }
     if (isBlockedHost(parsed.hostname)) return res.status(403).send('Blocked host');
 
+    const reqHeaders = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity',
+      'Referer': parsed.hostname.includes('instagram')
+        ? 'https://www.instagram.com/'
+        : parsed.hostname.includes('fbcdn') || parsed.hostname.includes('facebook')
+          ? 'https://www.facebook.com/'
+          : parsed.origin + '/'
+    };
+
+    // Browser ka Pause/Resume Range header aage forward karein
+    if (req.headers.range) {
+      reqHeaders['Range'] = req.headers.range;
+    }
+
     const client = parsed.protocol === 'https:' ? httpsMod : httpMod;
-    client
-      .get(
-        currentUrl,
-        {
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            Accept: '*/*',
-            Referer: parsed.origin + '/',
-          },
-        },
-        (upstream) => {
-          if ([301, 302, 303, 307, 308].includes(upstream.statusCode) && upstream.headers.location) {
-            const nextUrl = new URL(upstream.headers.location, currentUrl).toString();
-            upstream.resume();
-            return streamWithRedirects(nextUrl, hops + 1);
-          }
+    const upstreamReq = client.get(currentUrl, { headers: reqHeaders }, (upstream) => {
+      if ([301, 302, 303, 307, 308].includes(upstream.statusCode) && upstream.headers.location) {
+        const nextUrl = new URL(upstream.headers.location, currentUrl).toString();
+        upstream.resume();
+        return streamWithRedirects(nextUrl, hops + 1);
+      }
 
-          if (upstream.statusCode && upstream.statusCode >= 400) {
-            upstream.resume();
-            return res.redirect(targetUrl);
-          }
+      if (upstream.statusCode && upstream.statusCode >= 400) {
+        upstream.resume();
+        return res.status(upstream.statusCode).send('Upstream media expired or blocked. Please fetch link again.');
+      }
 
-          res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-          res.setHeader('Content-Type', upstream.headers['content-type'] || 'application/octet-stream');
-          if (upstream.headers['content-length']) {
-            res.setHeader('Content-Length', upstream.headers['content-length']);
-          }
-          upstream.pipe(res);
-        }
-      )
-      .on('error', () => {
-        if (!res.headersSent) res.redirect(targetUrl);
+      const statusCode = upstream.statusCode === 206 ? 206 : 200;
+      res.status(statusCode);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+      res.setHeader('Content-Type', upstream.headers['content-type'] || 'application/octet-stream');
+      res.setHeader('Accept-Ranges', 'bytes');
+
+      if (upstream.headers['content-length']) {
+        res.setHeader('Content-Length', upstream.headers['content-length']);
+      }
+      if (upstream.headers['content-range']) {
+        res.setHeader('Content-Range', upstream.headers['content-range']);
+      }
+
+      req.on('close', () => {
+        upstream.destroy();
       });
+
+      upstream.pipe(res);
+    });
+
+    upstreamReq.setTimeout(30000, () => {
+      upstreamReq.destroy();
+    });
+
+    upstreamReq.on('error', () => {
+      if (!res.headersSent) res.status(502).send('Stream connection interrupted');
+    });
   }
 
   streamWithRedirects(targetUrl);

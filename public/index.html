@@ -3395,40 +3395,67 @@ async function startUniversalDownload() {
           try {
             let handledInBrowser = false;
 
-            // 1. Direct stream download on user's own IP (bypasses YouTube IP-lock)
-            if (item.directUrl && /googlevideo\.com/i.test(item.directUrl)) {
-              const dRes = await fetch(item.directUrl);
-              if (dRes.ok) {
-                const blob = await dRes.blob();
-                triggerBlobSave(blob, item.filename || 'media.mp4');
+            const triggerNativeDirectSave = (directUrl, fname) => {
+              const link = document.createElement('a');
+              link.href = directUrl;
+              link.setAttribute('download', fname || 'media.mp4');
+              link.setAttribute('target', '_blank');
+              link.setAttribute('rel', 'noopener noreferrer');
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+            };
+
+            // 1. Direct stream download on user's own IP (CORS-safe native fallback)
+            if (item.directUrl && (item.useDirectOnly || /googlevideo\.com/i.test(item.directUrl))) {
+              try {
+                const dRes = await fetch(item.directUrl);
+                if (dRes.ok) {
+                  const blob = await dRes.blob();
+                  triggerBlobSave(blob, item.filename || 'media.mp4');
+                  handledInBrowser = true;
+                }
+              } catch (_) {
+                // Browser CORS block hone par seedha native link open/download karein
+              }
+
+              if (!handledInBrowser) {
+                triggerNativeDirectSave(item.directUrl, item.filename || 'media.mp4');
                 handledInBrowser = true;
               }
             }
 
             // 2. Fetch HD video + audio on user's phone IP, then fast-merge on server
             if (!handledInBrowser && item.vUrl && item.aUrl && /googlevideo\.com/i.test(item.vUrl)) {
-              const [vRes, aRes] = await Promise.all([fetch(item.vUrl), fetch(item.aUrl)]);
-              if (vRes.ok && aRes.ok) {
-                const [vBuf, aBuf] = await Promise.all([vRes.arrayBuffer(), aRes.arrayBuffer()]);
-                const combined = new Uint8Array(8 + vBuf.byteLength + aBuf.byteLength);
-                const view = new DataView(combined.buffer);
-                view.setUint32(0, vBuf.byteLength, false);
-                view.setUint32(4, aBuf.byteLength, false);
-                combined.set(new Uint8Array(vBuf), 8);
-                combined.set(new Uint8Array(aBuf), 8 + vBuf.byteLength);
+              try {
+                const [vRes, aRes] = await Promise.all([fetch(item.vUrl), fetch(item.aUrl)]);
+                if (vRes.ok && aRes.ok) {
+                  const [vBuf, aBuf] = await Promise.all([vRes.arrayBuffer(), aRes.arrayBuffer()]);
+                  const combined = new Uint8Array(8 + vBuf.byteLength + aBuf.byteLength);
+                  const view = new DataView(combined.buffer);
+                  view.setUint32(0, vBuf.byteLength, false);
+                  view.setUint32(4, aBuf.byteLength, false);
+                  combined.set(new Uint8Array(vBuf), 8);
+                  combined.set(new Uint8Array(aBuf), 8 + vBuf.byteLength);
 
-                const mergeRes = await fetch('/api/merge-blobs', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/octet-stream',
-                    'X-Filename': encodeURIComponent(item.filename || 'video.mp4')
-                  },
-                  body: combined
-                });
+                  const mergeRes = await fetch('/api/merge-blobs', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/octet-stream',
+                      'X-Filename': encodeURIComponent(item.filename || 'video.mp4')
+                    },
+                    body: combined
+                  });
 
-                if (mergeRes.ok) {
-                  const mergedBlob = await mergeRes.blob();
-                  triggerBlobSave(mergedBlob, item.filename || 'video.mp4');
+                  if (mergeRes.ok) {
+                    const mergedBlob = await mergeRes.blob();
+                    triggerBlobSave(mergedBlob, item.filename || 'video.mp4');
+                    handledInBrowser = true;
+                  }
+                }
+              } catch (_) {
+                if (item.directUrl) {
+                  triggerNativeDirectSave(item.directUrl, item.filename || 'video.mp4');
                   handledInBrowser = true;
                 }
               }

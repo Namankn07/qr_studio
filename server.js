@@ -723,7 +723,63 @@ function registerReadyFile(filePath, filename) {
   }, 10 * 60 * 1000);
   return id;
 }
+app.post('/api/merge-blobs', (req, res) => {
+  const chunks = [];
+  req.on('data', (chunk) => chunks.push(chunk));
+  req.on('end', () => {
+    try {
+      const fullBuf = Buffer.concat(chunks);
+      if (fullBuf.length < 16) {
+        return res.status(400).json({ error: 'Invalid media stream data.' });
+      }
+      const vLen = fullBuf.readUInt32BE(0);
+      const aLen = fullBuf.readUInt32BE(4);
+      if (8 + vLen + aLen > fullBuf.length || !ffmpegPath) {
+        return res.status(400).json({ error: 'Incomplete stream buffers or FFmpeg unavailable.' });
+      }
 
+      const rawName = decodeURIComponent(req.headers['x-filename'] || 'qr_studio_video.mp4');
+      const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^_+|_+$/g, '') || 'qr_studio_video.mp4';
+      const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const vTemp = path.join(os.tmpdir(), `v_${stamp}.mp4`);
+      const aTemp = path.join(os.tmpdir(), `a_${stamp}.m4a`);
+      const outTemp = path.join(os.tmpdir(), `out_${stamp}.mp4`);
+
+      fs.writeFileSync(vTemp, fullBuf.subarray(8, 8 + vLen));
+      fs.writeFileSync(aTemp, fullBuf.subarray(8 + vLen, 8 + vLen + aLen));
+
+      const cleanup = () => {
+        [vTemp, aTemp, outTemp].forEach((f) => fs.unlink(f, () => {}));
+      };
+
+      const ff = spawn(ffmpegPath, [
+        '-y', '-i', vTemp, '-i', aTemp,
+        '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
+        '-movflags', '+faststart', outTemp
+      ]);
+
+      ff.on('close', (code) => {
+        if (code !== 0 || !fs.existsSync(outTemp)) {
+          cleanup();
+          return res.status(500).json({ error: 'FFmpeg merge failed.' });
+        }
+        res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+        const stream = fs.createReadStream(outTemp);
+        stream.on('close', cleanup);
+        stream.on('error', cleanup);
+        stream.pipe(res);
+      });
+
+      ff.on('error', () => {
+        cleanup();
+        res.status(500).json({ error: 'FFmpeg process error.' });
+      });
+    } catch (e) {
+      res.status(500).json({ error: 'Server merge error.' });
+    }
+  });
+});
 app.post('/api/universal-download', async (req, res) => {
   try {
     const { url, mode } = req.body || {};

@@ -3373,39 +3373,94 @@ async function startUniversalDownload() {
         const origHtml = `<span>${escapeHtml(item.label || 'Download File')}</span>${downloadIcon}`;
         btn.innerHTML = origHtml;
 
-        btn.addEventListener('click', async () => {
+   btn.addEventListener('click', async () => {
           if (btn.disabled) return;
           btn.disabled = true;
           btn.classList.add('opacity-75');
-          btn.innerHTML = `<span>Preparing &amp; Merging Audio/Video...</span>${spinnerIcon}`;
+          btn.innerHTML = `<span>Downloading &amp; Merging...</span>${spinnerIcon}`;
 
           if (statusBox) statusBox.classList.add('hidden');
 
-          try {
-            const prepRes = await fetch('/api/prepare-download', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                directUrl: item.directUrl || '',
-                vUrl: item.vUrl || '',
-                aUrl: item.aUrl || '',
-                pageUrl: item.pageUrl || url,
-                mode: item.mode || mode,
-                filename: item.filename || 'video.mp4'
-              })
-            });
-
-            const prepData = await prepRes.json();
-            if (!prepRes.ok || !prepData.downloadUrl) {
-              throw new Error(prepData.error || 'Failed to prepare video download.');
-            }
-
+          const triggerBlobSave = (blob, fname) => {
+            const blobUrl = URL.createObjectURL(blob);
             const link = document.createElement('a');
-            link.href = prepData.downloadUrl;
-            link.setAttribute('download', prepData.filename || item.filename || 'video.mp4');
+            link.href = blobUrl;
+            link.setAttribute('download', fname);
             document.body.appendChild(link);
             link.click();
             link.remove();
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+          };
+
+          try {
+            let handledInBrowser = false;
+
+            // 1. Direct stream download on user's own IP (bypasses YouTube IP-lock)
+            if (item.directUrl && /googlevideo\.com/i.test(item.directUrl)) {
+              const dRes = await fetch(item.directUrl);
+              if (dRes.ok) {
+                const blob = await dRes.blob();
+                triggerBlobSave(blob, item.filename || 'media.mp4');
+                handledInBrowser = true;
+              }
+            }
+
+            // 2. Fetch HD video + audio on user's phone IP, then fast-merge on server
+            if (!handledInBrowser && item.vUrl && item.aUrl && /googlevideo\.com/i.test(item.vUrl)) {
+              const [vRes, aRes] = await Promise.all([fetch(item.vUrl), fetch(item.aUrl)]);
+              if (vRes.ok && aRes.ok) {
+                const [vBuf, aBuf] = await Promise.all([vRes.arrayBuffer(), aRes.arrayBuffer()]);
+                const combined = new Uint8Array(8 + vBuf.byteLength + aBuf.byteLength);
+                const view = new DataView(combined.buffer);
+                view.setUint32(0, vBuf.byteLength, false);
+                view.setUint32(4, aBuf.byteLength, false);
+                combined.set(new Uint8Array(vBuf), 8);
+                combined.set(new Uint8Array(aBuf), 8 + vBuf.byteLength);
+
+                const mergeRes = await fetch('/api/merge-blobs', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/octet-stream',
+                    'X-Filename': encodeURIComponent(item.filename || 'video.mp4')
+                  },
+                  body: combined
+                });
+
+                if (mergeRes.ok) {
+                  const mergedBlob = await mergeRes.blob();
+                  triggerBlobSave(mergedBlob, item.filename || 'video.mp4');
+                  handledInBrowser = true;
+                }
+              }
+            }
+
+            // 3. Fallback for Instagram / Facebook / non-YouTube links
+            if (!handledInBrowser) {
+              const prepRes = await fetch('/api/prepare-download', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  directUrl: item.directUrl || '',
+                  vUrl: item.vUrl || '',
+                  aUrl: item.aUrl || '',
+                  pageUrl: item.pageUrl || url,
+                  mode: item.mode || mode,
+                  filename: item.filename || 'video.mp4'
+                })
+              });
+
+              const prepData = await prepRes.json();
+              if (!prepRes.ok || !prepData.downloadUrl) {
+                throw new Error(prepData.error || 'Failed to prepare video download.');
+              }
+
+              const link = document.createElement('a');
+              link.href = prepData.downloadUrl;
+              link.setAttribute('download', prepData.filename || item.filename || 'video.mp4');
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+            }
 
             showToast('Download started! Check your Downloads folder.', 'success');
             btn.innerHTML = `<span>Download Started! Click to Download Again</span>${downloadIcon}`;
@@ -3423,7 +3478,6 @@ async function startUniversalDownload() {
             btn.classList.remove('opacity-75');
           }
         });
-
         btnList.appendChild(btn);
       });
     }

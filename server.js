@@ -152,6 +152,7 @@ app.get('/sitemap.xml', (req, res) => {
 const os = require('os');
 const fs = require('fs');
 const { execFile } = require('child_process');
+const ffmpegPath = require('ffmpeg-static');
 
 const YT_DLP_BIN = path.join(
   os.tmpdir(),
@@ -617,74 +618,172 @@ app.post('/api/universal-download', async (req, res) => {
  const data = await apiRes.json();
     const medias = Array.isArray(data.medias) ? data.medias : [];
     const ytId = extractYouTubeId(cleanUrl);
+    const safeTitle = (data.title || 'Media Ready to Download').slice(0, 120);
+    const baseFile = safeTitle.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 40) || 'qr_studio_media';
 
-    let chosen = [];
+    // Helper: Check karein ki stream mein audio hai ya silent (video-only) hai
+    const isAudioStream = (m) =>
+      m && m.url && (m.type === 'audio' || /mp3|m4a|audio/i.test(m.extension || m.quality || ''));
 
-    if (mode === 'audio') {
-      chosen = medias.filter(
-        (m) => m && m.url && (m.type === 'audio' || /mp3|m4a|audio/i.test(m.extension || m.quality || ''))
-      );
-    } else {
-      const videoWithAudioFilter = (m) => {
-        if (!m || !m.url) return false;
-        const isAudioOnly = m.type === 'audio' || /mp3|m4a|audio/i.test(m.extension || '');
-        if (isAudioOnly) return false;
-        // Bina audio (muted) wale YouTube DASH streams ko exclude karein
-        if (m.is_audio === false || m.hasAudio === false || m.mute === true || m.no_audio === true) return false;
-        if ('audioQuality' in m && !m.audioQuality) return false;
-        if (/no[-_\s]?audio|without[-_\s]?audio|video[-_\s]?only|mute/i.test(String(m.quality || m.formatNote || ''))) {
+    const hasEmbeddedAudio = (m) => {
+      if (!m || !m.url || isAudioStream(m)) return false;
+      if (m.is_audio === false || m.has_audio === false || m.hasAudio === false || m.audio === false || m.mute === true || m.no_audio === true) {
+        return false;
+      }
+      if ('audioQuality' in m && !m.audioQuality) return false;
+      if ('audioChannels' in m && !m.audioChannels) return false;
+      if (/no[-_\s]?audio|without[-_\s]?audio|video[-_\s]?only|mute/i.test(String(m.quality || m.formatNote || ''))) {
+        return false;
+      }
+      // YouTube googlevideo URLs mein sirf itag 18, 22, 17, 36, 43 mein hi audio hota hai
+      if (m.url.includes('googlevideo.com')) {
+        const itagMatch = m.url.match(/[?&]itag=(\d+)/);
+        if (itagMatch && !['18', '22', '17', '36', '43'].includes(itagMatch[1])) {
           return false;
         }
-        return true;
-      };
+      }
+      return true;
+    };
 
-      const muxedVideos = medias.filter(videoWithAudioFilter).sort((a, b) => {
-        const aMp4 = (a.extension || '').toLowerCase() === 'mp4' ? 1 : 0;
-        const bMp4 = (b.extension || '').toLowerCase() === 'mp4' ? 1 : 0;
-        return bMp4 - aMp4;
-      });
-
-      if (muxedVideos.length > 0) {
-        chosen = muxedVideos;
-      } else if (ytId) {
-        // Backup: Agar RapidAPI mein sirf muted stream mile toh Invidious/Piped se audio+video stream nikalein
-        const ytFallback = await extractYouTubeUnblocked(ytId, 'video');
-        if (ytFallback && ytFallback.items && ytFallback.items.length > 0) {
-          return res.json(ytFallback);
+    if (mode === 'audio') {
+      const audios = medias.filter(isAudioStream);
+      if (audios.length === 0 && ytId) {
+        const ytAudioFallback = await extractYouTubeUnblocked(ytId, 'audio');
+        if (ytAudioFallback && ytAudioFallback.items && ytAudioFallback.items.length > 0) {
+          return res.json(ytAudioFallback);
         }
       }
-
-      if (chosen.length === 0) {
-        chosen = medias.filter((m) => m && m.url && m.type !== 'audio');
+      if (audios.length === 0) {
+        return res.status(400).json({ error: 'Could not extract audio from this link.' });
       }
-    }
-
-    if (chosen.length === 0) {
-      return res.status(400).json({
-        error: 'Could not extract media from this link. Make sure the post/video is public.'
+      const items = audios.slice(0, 2).map((m, idx) => {
+        const ext = m.extension || 'm4a';
+        const q = m.quality ? ` (${m.quality})` : '';
+        return {
+          label: `Download Audio${q} ${ext.toUpperCase()}`,
+          filename: `${baseFile}_audio_${idx + 1}.${ext}`,
+          directUrl: m.url,
+          useDirectOnly: true,
+        };
+      });
+      return res.json({
+        platform: data.source || 'Social Media',
+        title: safeTitle,
+        thumbnail: data.thumbnail || '',
+        items,
       });
     }
 
-    const items = chosen.slice(0, 3).map((m, idx) => {
-      const ext = m.extension || (mode === 'audio' ? 'mp3' : 'mp4');
-      const q = m.quality ? ` (${m.quality})` : '';
-      return {
-        label: `Download ${mode === 'audio' ? 'Audio' : 'Video'}${q} ${ext.toUpperCase()}`,
-        filename: `media_${Date.now()}_${idx + 1}.${ext}`,
-        directUrl: m.url,
-        useDirectOnly: true
-      };
+    // Video Mode: Pehle muxed (audio+video) streams nikalein
+    const muxedVideos = medias.filter(hasEmbeddedAudio).sort((a, b) => {
+      const aMp4 = (a.extension || '').toLowerCase() === 'mp4' ? 1 : 0;
+      const bMp4 = (b.extension || '').toLowerCase() === 'mp4' ? 1 : 0;
+      return bMp4 - aMp4;
     });
+
+    const videoOnlyStreams = medias
+      .filter((m) => m && m.url && !isAudioStream(m) && !hasEmbeddedAudio(m))
+      .sort((a, b) => parseInt(b.quality || '0', 10) - parseInt(a.quality || '0', 10));
+
+    const audioStreams = medias
+      .filter(isAudioStream)
+      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+    const items = [];
+
+    // Option 1: Agar HD silent video + alag audio stream dono hain, to FFmpeg se merge karke AAC audio ke saath dein
+    if (videoOnlyStreams.length > 0 && audioStreams.length > 0 && ffmpegPath) {
+      const bestV = videoOnlyStreams[0];
+      const bestA = audioStreams[0];
+      const qLabel = bestV.quality ? ` (${bestV.quality} + Audio)` : ' (HD + Audio)';
+      const fname = `${baseFile}_HD.mp4`;
+      items.push({
+        label: `Download Video${qLabel} MP4`,
+        filename: fname,
+        proxyUrl: `/api/merge-av?v=${encodeURIComponent(bestV.url)}&a=${encodeURIComponent(bestA.url)}&filename=${encodeURIComponent(fname)}`,
+      });
+    }
+
+    // Option 2: Ready muxed videos (jinme pehle se audio hai)
+    muxedVideos.slice(0, 2).forEach((m, idx) => {
+      const ext = m.extension || 'mp4';
+      const q = m.quality ? ` (${m.quality})` : '';
+      items.push({
+        label: `Download Video${q} ${ext.toUpperCase()}`,
+        filename: `${baseFile}_${idx + 1}.${ext}`,
+        directUrl: m.url,
+        useDirectOnly: true,
+      });
+    });
+
+    // Option 3: YouTube fallback agar abhi bhi koi audio+video item nahi mila
+    if (items.length === 0 && ytId) {
+      const ytFallback = await extractYouTubeUnblocked(ytId, 'video');
+      if (ytFallback && ytFallback.items && ytFallback.items.length > 0) {
+        return res.json(ytFallback);
+      }
+    }
+
+    if (items.length === 0) {
+      return res.status(400).json({
+        error: 'Could not extract video with audio from this link. Make sure the video is public.',
+      });
+    }
 
     return res.json({
       platform: data.source || 'Social Media',
-      title: (data.title || 'Media Ready to Download').slice(0, 120),
+      title: safeTitle,
       thumbnail: data.thumbnail || '',
-      items
+      items,
     });
   } catch (err) {
     return res.status(500).json({ error: 'Server extraction error. Please try again.' });
   }
+});
+
+// FFmpeg Audio + Video Merger (Silent HD video aur audio ko AAC sound ke saath jodta hai)
+app.get('/api/merge-av', (req, res) => {
+  const videoUrl = String(req.query.v || '').trim();
+  const audioUrl = String(req.query.a || '').trim();
+  const safeFilename = String(req.query.filename || 'youtube_video.mp4').replace(/[^a-zA-Z0-9._-]/g, '_');
+
+  if (!ffmpegPath || !/^https:\/\//i.test(videoUrl) || !/^https:\/\//i.test(audioUrl)) {
+    return res.status(400).send('Invalid media streams');
+  }
+
+  try {
+    const vHost = new URL(videoUrl).hostname;
+    const aHost = new URL(audioUrl).hostname;
+    if (isBlockedHost(vHost) || isBlockedHost(aHost)) {
+      return res.status(403).send('Blocked host');
+    }
+  } catch (e) {
+    return res.status(400).send('Invalid stream URL');
+  }
+
+  const tempOut = path.join(os.tmpdir(), `mux_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp4`);
+  const ffArgs = [
+    '-y',
+    '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
+    '-i', videoUrl,
+    '-i', audioUrl,
+    '-c:v', 'copy',
+    '-c:a', 'aac',
+    '-b:a', '192k',
+    '-movflags', '+faststart',
+    tempOut,
+  ];
+
+  execFile(ffmpegPath, ffArgs, { timeout: 120000, maxBuffer: 10 * 1024 * 1024 }, (err) => {
+    if (err || !fs.existsSync(tempOut)) {
+      fs.unlink(tempOut, () => {});
+      if (!res.headersSent) return res.status(500).send('Audio-Video merge failed');
+      return;
+    }
+    res.download(tempOut, safeFilename, () => {
+      fs.unlink(tempOut, () => {});
+    });
+  });
 });
 
 // Zero-Storage Direct Stream Proxy (Streams directly to user's Downloads folder)

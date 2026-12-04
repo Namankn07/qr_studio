@@ -1338,6 +1338,17 @@ app.post('/api/delete-cloud-media', async (req, res) => {
   }
 });
 
+// Android Share Menu Fallback Route (YouTube / Instagram / Links)
+app.get('/share-target', (req, res) => {
+  const raw = `${req.query.url || ''} ${req.query.text || ''} ${req.query.title || ''}`;
+  const match = raw.match(/https?:\/\/[^\s]+/i);
+  if (match) {
+    return res.redirect(`/?shared_url=${encodeURIComponent(match[0])}`);
+  }
+  return res.redirect('/');
+});
+
+// Iske niche aapka pehle se maujood app.get('*', ...) rahega
 app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });

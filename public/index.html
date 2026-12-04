@@ -1895,7 +1895,53 @@
       setupGeneratorFileDragAndDrop();
       checkUrlForSharedFile();
     });
+    window.addEventListener('DOMContentLoaded', () => {
+    updateColorLabels();
+    setGeneratorType('file');
+    renderHistoryList();
+    setupDragAndDrop();
+    setupGeneratorFileDragAndDrop();
+    checkUrlForSharedFile();
+    handleIncomingAndroidShare();
+  });
 
+  async function handleIncomingAndroidShare() {
+    const params = new URLSearchParams(window.location.search);
+
+    // Case A: YouTube / Instagram / Browser se Link share hua hai
+    const rawShared = params.get('shared_url') || params.get('url') || params.get('text') || '';
+    const urlMatch = rawShared.match(/https?:\/\/[^\s]+/i);
+    if (urlMatch) {
+      const cleanLink = urlMatch[0];
+      window.history.replaceState({}, document.title, '/');
+      switchMainTab('downloader');
+      const dlInput = document.getElementById('dl-url-input');
+      if (dlInput) {
+        dlInput.value = cleanLink;
+        setTimeout(() => startUniversalDownload(), 300);
+      }
+      return;
+    }
+
+    // Case B: Gallery / File Manager se Photo ya PDF share hui hai
+    if (params.get('shared_file') === '1' && 'caches' in window) {
+      window.history.replaceState({}, document.title, '/');
+      try {
+        const cache = await caches.open('qr-share-target-v1');
+        const cachedRes = await cache.match('/shared-media-file');
+        if (cachedRes) {
+          const blob = await cachedRes.blob();
+          const fileName = decodeURIComponent(cachedRes.headers.get('X-File-Name') || 'shared_file');
+          const sharedFile = new File([blob], fileName, { type: blob.type });
+          await cache.delete('/shared-media-file');
+
+          switchMainTab('generate');
+          setGeneratorType('file');
+          setTimeout(() => processSelectedGeneratorFile(sharedFile), 300);
+        }
+      } catch (e) {}
+    }
+  }
     // Listen for hash changes (#file=<id>) so in-app links never cause page reloads
     window.addEventListener('hashchange', () => {
       checkUrlForSharedFile();
@@ -3782,13 +3828,7 @@ async function startUniversalDownload() {
         const res = await fetch('/api/monetization-config');
         const cfg = await res.json();
 
-        // Automatically inject Adsterra / Monetag script if configured in Render Env
-        if (cfg.adScriptUrl) {
-          const s = document.createElement('script');
-          s.src = cfg.adScriptUrl;
-          s.async = true;
-          document.body.appendChild(s);
-        }
+     
 
         // Automatically show optional "Support Creator" UPI button in footer if UPI ID is set
         if (cfg.upiId) {

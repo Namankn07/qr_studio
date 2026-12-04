@@ -3286,10 +3286,9 @@ async function extractFromUserBrowser(rawUrl, mode) {
 
 async function startUniversalDownload() {
   const urlInput = document.getElementById('dl-url-input');
-  const url = ((urlInput && urlInput.value) || '').trim();
+  const rawInput = ((urlInput && urlInput.value) || '').trim();
   const mode = downloaderMode || 'video';
 
-  // Exact IDs matching your HTML structure
   const statusBox = document.getElementById('dl-status-box');
   const spinner = document.getElementById('dl-spinner');
   const statusText = document.getElementById('dl-status-text');
@@ -3300,12 +3299,26 @@ async function startUniversalDownload() {
   const btnList = document.getElementById('dl-buttons-list');
   const fetchBtn = document.getElementById('dl-fetch-btn');
 
-  if (!url) {
+  if (!rawInput) {
     showToast('Please paste a video, reel, audio, or file link first.', 'error');
     return;
   }
 
-  // Show loading box immediately
+  // Proper URL validation (taaki galti se text ya command paste hone par crash na ho)
+  const candidateUrl = /^https?:\/\//i.test(rawInput) ? rawInput : `https://${rawInput}`;
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(candidateUrl);
+    if (!parsedUrl.hostname.includes('.') || /\s/.test(candidateUrl)) {
+      throw new Error('Invalid URL');
+    }
+  } catch (e) {
+    showToast('Please paste a valid URL (e.g. https://youtube.com/... or https://instagram.com/...)', 'error');
+    return;
+  }
+
+  const url = parsedUrl.href;
+
   if (resultCard) resultCard.classList.add('hidden');
   if (btnList) btnList.innerHTML = '';
   if (statusBox) statusBox.classList.remove('hidden');
@@ -3338,7 +3351,6 @@ async function startUniversalDownload() {
       data = serverData;
     }
 
-    // Hide loading box & populate result card
     if (statusBox) statusBox.classList.add('hidden');
     if (platformBadge) platformBadge.textContent = data.platform || 'MEDIA';
     if (resultTitle) resultTitle.textContent = data.title || 'Ready to Download';
@@ -3350,20 +3362,24 @@ async function startUniversalDownload() {
       thumbImg.classList.add('hidden');
     }
 
- if (btnList) {
+    if (btnList) {
       data.items.forEach((item) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.style.cssText = 'width:100%;border:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;padding:12px 16px;background:linear-gradient(135deg,#0f172a,#1e293b);color:#fff;text-decoration:none;border-radius:10px;font-weight:700;font-size:13px;';
-        const origHtml = `<span>${escapeHtml(item.label || 'Download File')}</span><i class="fa-solid fa-download"></i>`;
+        btn.className = 'w-full flex items-center justify-between gap-2 px-4 py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs sm:text-sm shadow-lg transition cursor-pointer';
+
+        const downloadIcon = `<svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>`;
+        const spinnerIcon = `<span class="w-4 h-4 rounded-full border-2 border-white border-t-transparent animate-spin shrink-0"></span>`;
+        const origHtml = `<span>${escapeHtml(item.label || 'Download File')}</span>${downloadIcon}`;
         btn.innerHTML = origHtml;
 
         btn.addEventListener('click', async () => {
           if (btn.disabled) return;
           btn.disabled = true;
-          btn.style.opacity = '0.75';
-          btn.innerHTML = `<span>Preparing & Merging Audio/Video...</span><i class="fa-solid fa-spinner fa-spin"></i>`;
-          if (errEl) errEl.style.display = 'none';
+          btn.classList.add('opacity-75');
+          btn.innerHTML = `<span>Preparing &amp; Merging Audio/Video...</span>${spinnerIcon}`;
+
+          if (statusBox) statusBox.classList.add('hidden');
 
           try {
             const prepRes = await fetch('/api/prepare-download', {
@@ -3391,16 +3407,20 @@ async function startUniversalDownload() {
             link.click();
             link.remove();
 
-            btn.innerHTML = `<span>Download Started! Click to Download Again</span><i class="fa-solid fa-check"></i>`;
+            showToast('Download started! Check your Downloads folder.', 'success');
+            btn.innerHTML = `<span>Download Started! Click to Download Again</span>${downloadIcon}`;
           } catch (e) {
-            if (errEl) {
-              errEl.textContent = e.message || 'Download failed. Please try again.';
-              errEl.style.display = 'block';
+            if (statusBox) statusBox.classList.remove('hidden');
+            if (spinner) spinner.classList.add('hidden');
+            if (statusText) {
+              statusText.className = 'text-rose-400 font-medium';
+              statusText.textContent = e.message || 'Download failed. Please try again.';
             }
+            showToast(e.message || 'Download failed.', 'error');
             btn.innerHTML = origHtml;
           } finally {
             btn.disabled = false;
-            btn.style.opacity = '1';
+            btn.classList.remove('opacity-75');
           }
         });
 

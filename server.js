@@ -731,8 +731,16 @@ app.post('/api/universal-download', async (req, res) => {
       return res.status(400).json({ error: 'Please provide a valid URL.' });
     }
 
-    const cleanUrl = /^https?:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`;
-
+const rawTrimmed = url.trim();
+const cleanUrl = /^https?:\/\//i.test(rawTrimmed) ? rawTrimmed : `https://${rawTrimmed}`;
+try {
+  const parsed = new URL(cleanUrl);
+  if (!parsed.hostname.includes('.') || /\s/.test(cleanUrl)) {
+    return res.status(400).json({ error: 'Please enter a valid public URL.' });
+  }
+} catch {
+  return res.status(400).json({ error: 'Please enter a valid public URL.' });
+}
     // 1. Direct file links (.mp4, .mp3, .pdf, .jpg, .zip)
     if (/\.(mp4|webm|mov|mp3|m4a|wav|pdf|jpg|jpeg|png|webp|zip)(\?.*)?$/i.test(cleanUrl)) {
       const extMatch = cleanUrl.match(/\.([a-z0-9]+)(?:\?.*)?$/i);
@@ -923,6 +931,11 @@ app.post('/api/prepare-download', async (req, res) => {
           '-reconnect_delay_max', '3',
           '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
           '-i', vUrl,
+          '-user_agent', ua,
+          '-headers', 'Referer: https://www.youtube.com/\r\nOrigin: https://www.youtube.com\r\n',
+          '-reconnect', '1',
+          '-reconnect_streamed', '1',
+          '-reconnect_delay_max', '3',
           '-i', aUrl,
           '-c:v', 'copy',
           '-c:a', 'aac',

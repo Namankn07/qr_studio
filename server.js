@@ -572,6 +572,158 @@ async function extractSocialFast(rawUrl, host, mode) {
   return null;
 }
 
+const readyDownloads = new Map();
+
+async function getYtDlpPath() {
+  const isWin = process.platform === 'win32';
+  const binName = isWin ? 'yt-dlp.exe' : 'yt-dlp';
+  const tmpBin = path.join(os.tmpdir(), binName);
+  if (fs.existsSync(tmpBin) && fs.statSync(tmpBin).size > 1000000) {
+    return tmpBin;
+  }
+
+  const dlUrl = isWin
+    ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
+    : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
+
+  const res = await fetch(dlUrl, { redirect: 'follow' });
+  if (!res.ok) throw new Error('Failed to download yt-dlp engine');
+  const buf = Buffer.from(await res.arrayBuffer());
+  fs.writeFileSync(tmpBin, buf);
+  if (!isWin) fs.chmodSync(tmpBin, 0o755);
+  return tmpBin;
+}
+
+function downloadUrlToFile(targetUrl, destPath, customReferer = '', hops = 0) {
+  return new Promise((resolve, reject) => {
+    if (hops > 6) return reject(new Error('Too many redirects'));
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch (e) {
+      return reject(new Error('Invalid URL'));
+    }
+    if (isBlockedHost(parsed.hostname)) return reject(new Error('Blocked host'));
+
+    const httpMod = parsed.protocol === 'https:' ? require('https') : require('http');
+    const referer = customReferer || (
+      parsed.hostname.includes('instagram')
+        ? 'https://www.instagram.com/'
+        : parsed.hostname.includes('fbcdn') || parsed.hostname.includes('facebook')
+          ? 'https://www.facebook.com/'
+          : parsed.origin + '/'
+    );
+
+    const req = httpMod.get(targetUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': '*/*',
+        'Accept-Encoding': 'identity',
+        'Referer': referer
+      }
+    }, (upstream) => {
+      if ([301, 302, 303, 307, 308].includes(upstream.statusCode) && upstream.headers.location) {
+        const nextUrl = new URL(upstream.headers.location, targetUrl).toString();
+        upstream.resume();
+        return resolve(downloadUrlToFile(nextUrl, destPath, referer, hops + 1));
+      }
+
+      if (!upstream.statusCode || upstream.statusCode >= 400) {
+        upstream.resume();
+        return reject(new Error(`Upstream status ${upstream.statusCode}`));
+      }
+
+      const fileStream = fs.createWriteStream(destPath);
+      upstream.pipe(fileStream);
+
+      fileStream.on('finish', () => {
+        fileStream.close(() => {
+          if (fs.existsSync(destPath) && fs.statSync(destPath).size > 5000) {
+            resolve(destPath);
+          } else {
+            fs.unlink(destPath, () => {});
+            reject(new Error('Empty media file'));
+          }
+        });
+      });
+
+      fileStream.on('error', (err) => {
+        fs.unlink(destPath, () => {});
+        reject(err);
+      });
+    });
+
+    req.setTimeout(35000, () => {
+      req.destroy(new Error('Download timeout'));
+    });
+
+    req.on('error', (err) => {
+      fs.unlink(destPath, () => {});
+      reject(err);
+    });
+  });
+}
+
+async function runYtDlpToFile(pageUrl, mode, destPath) {
+  const binPath = await getYtDlpPath();
+  const isAudio = mode === 'audio';
+
+  const ytArgs = [
+    '--no-warnings',
+    '--no-playlist',
+    '--no-check-certificates',
+    '--geo-bypass',
+    '--force-ipv4',
+    '--extractor-args', 'youtube:player_client=android,tv_embedded,web',
+    '-o', destPath
+  ];
+
+  if (ffmpegPath) {
+    ytArgs.push('--ffmpeg-location', ffmpegPath);
+  }
+
+  if (isAudio) {
+    ytArgs.push('-f', 'bestaudio[ext=m4a]/bestaudio/best');
+  } else {
+    ytArgs.push(
+      '-f', 'bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best',
+      '--merge-output-format', 'mp4',
+      '--postprocessor-args', 'ffmpeg:-c:v copy -c:a aac -b:a 192k -movflags +faststart'
+    );
+  }
+
+  if (process.env.YT_COOKIES) {
+    const cookiePath = path.join(os.tmpdir(), 'yt_cookies.txt');
+    fs.writeFileSync(cookiePath, process.env.YT_COOKIES.replace(/\\n/g, '\n'));
+    ytArgs.push('--cookies', cookiePath);
+  }
+
+  ytArgs.push(pageUrl);
+
+  return new Promise((resolve, reject) => {
+    execFile(binPath, ytArgs, { timeout: 120000, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err || !fs.existsSync(destPath) || fs.statSync(destPath).size < 5000) {
+        fs.unlink(destPath, () => {});
+        return reject(new Error(stderr || (err && err.message) || 'yt-dlp failed'));
+      }
+      resolve(destPath);
+    });
+  });
+}
+
+function registerReadyFile(filePath, filename) {
+  const id = `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+  readyDownloads.set(id, { filePath, filename });
+  setTimeout(() => {
+    const entry = readyDownloads.get(id);
+    if (entry) {
+      readyDownloads.delete(id);
+      fs.unlink(entry.filePath, () => {});
+    }
+  }, 10 * 60 * 1000);
+  return id;
+}
+
 app.post('/api/universal-download', async (req, res) => {
   try {
     const { url, mode } = req.body || {};
@@ -592,8 +744,9 @@ app.post('/api/universal-download', async (req, res) => {
         items: [{
           label: `Download ${ext.toUpperCase()} File`,
           filename: fname,
-          proxyUrl: `/api/proxy-download?url=${encodeURIComponent(cleanUrl)}&filename=${encodeURIComponent(fname)}`,
-          directUrl: cleanUrl
+          directUrl: cleanUrl,
+          pageUrl: cleanUrl,
+          mode: mode || 'video'
         }]
       });
     }
@@ -618,9 +771,12 @@ app.post('/api/universal-download', async (req, res) => {
 
     const data = await apiRes.json();
     const medias = Array.isArray(data.medias) ? data.medias : [];
-    const ytId = extractYouTubeId(cleanUrl);
     const safeTitle = (data.title || 'Media Ready to Download').slice(0, 120);
-    const baseFile = safeTitle.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 40) || 'qr_studio_media';
+    const baseFile = safeTitle
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 40) || 'qr_studio_media';
 
     const isAudioStream = (m) =>
       m && m.url && (m.type === 'audio' || /mp3|m4a|audio/i.test(m.extension || m.quality || ''));
@@ -646,26 +802,28 @@ app.post('/api/universal-download', async (req, res) => {
 
     if (mode === 'audio') {
       const audios = medias.filter(isAudioStream);
-      if (audios.length === 0 && ytId) {
-        const ytAudioFallback = await extractYouTubeUnblocked(ytId, 'audio');
-        if (ytAudioFallback && ytAudioFallback.items && ytAudioFallback.items.length > 0) {
-          return res.json(ytAudioFallback);
-        }
-      }
-      if (audios.length === 0) {
-        return res.status(400).json({ error: 'Could not extract audio from this link.' });
-      }
       const items = audios.slice(0, 2).map((m, idx) => {
         const ext = m.extension || 'm4a';
         const q = m.quality ? ` (${m.quality})` : '';
-        const fname = `${baseFile}_audio_${idx + 1}.${ext}`;
         return {
           label: `Download Audio${q} ${ext.toUpperCase()}`,
-          filename: fname,
-          proxyUrl: `/api/proxy-download?url=${encodeURIComponent(m.url)}&filename=${encodeURIComponent(fname)}`,
-          directUrl: m.url
+          filename: `${baseFile}_audio_${idx + 1}.${ext}`,
+          directUrl: m.url,
+          pageUrl: cleanUrl,
+          mode: 'audio'
         };
       });
+
+      if (items.length === 0) {
+        items.push({
+          label: 'Download Audio (M4A)',
+          filename: `${baseFile}_audio.m4a`,
+          directUrl: '',
+          pageUrl: cleanUrl,
+          mode: 'audio'
+        });
+      }
+
       return res.json({
         platform: data.source || 'Social Media',
         title: safeTitle,
@@ -691,43 +849,42 @@ app.post('/api/universal-download', async (req, res) => {
 
     const items = [];
 
-    // Option 1: HD Merge (FFmpeg + yt-dlp fallback ke saath)
-    if (videoOnlyStreams.length > 0 && audioStreams.length > 0 && ffmpegPath) {
+    // Option 1: HD Video + Audio Merge (with automatic yt-dlp IP-lock bypass)
+    if (videoOnlyStreams.length > 0 && audioStreams.length > 0) {
       const bestV = videoOnlyStreams[0];
       const bestA = audioStreams[0];
       const qLabel = bestV.quality ? ` (${bestV.quality} + Audio)` : ' (HD + Audio)';
-      const fname = `${baseFile}_HD.mp4`;
       items.push({
         label: `Download Video${qLabel} MP4`,
-        filename: fname,
-        proxyUrl: `/api/merge-av?v=${encodeURIComponent(bestV.url)}&a=${encodeURIComponent(bestA.url)}&pageUrl=${encodeURIComponent(cleanUrl)}&filename=${encodeURIComponent(fname)}`
+        filename: `${baseFile}_HD.mp4`,
+        vUrl: bestV.url,
+        aUrl: bestA.url,
+        pageUrl: cleanUrl,
+        mode: 'video'
       });
     }
 
-    // Option 2: Ready muxed videos (Resumable Proxy ke through)
+    // Option 2: Muxed Video (with automatic yt-dlp fallback)
     muxedVideos.slice(0, 2).forEach((m, idx) => {
       const ext = m.extension || 'mp4';
       const q = m.quality ? ` (${m.quality})` : '';
-      const fname = `${baseFile}_${idx + 1}.${ext}`;
       items.push({
         label: `Download Video${q} ${ext.toUpperCase()}`,
-        filename: fname,
-        proxyUrl: `/api/proxy-download?url=${encodeURIComponent(m.url)}&filename=${encodeURIComponent(fname)}`,
-        directUrl: m.url
+        filename: `${baseFile}_${idx + 1}.${ext}`,
+        directUrl: m.url,
+        pageUrl: cleanUrl,
+        mode: 'video'
       });
     });
 
-    // Option 3: YouTube Unblocked Fallback
-    if (items.length === 0 && ytId) {
-      const ytFallback = await extractYouTubeUnblocked(ytId, 'video');
-      if (ytFallback && ytFallback.items && ytFallback.items.length > 0) {
-        return res.json(ytFallback);
-      }
-    }
-
+    // Option 3: Direct Engine Fallback agar RapidAPI empty aaye
     if (items.length === 0) {
-      return res.status(400).json({
-        error: 'Could not extract video with audio from this link. Make sure the video is public.'
+      items.push({
+        label: 'Download Video (HD MP4)',
+        filename: `${baseFile}.mp4`,
+        directUrl: '',
+        pageUrl: cleanUrl,
+        mode: 'video'
       });
     }
 
@@ -742,193 +899,84 @@ app.post('/api/universal-download', async (req, res) => {
   }
 });
 
-// FFmpeg Audio + Video Merger (Reconnect + yt-dlp Fallback ke saath)
-app.get('/api/merge-av', async (req, res) => {
-  const videoUrl = String(req.query.v || '').trim();
-  const audioUrl = String(req.query.a || '').trim();
-  const pageUrl = String(req.query.pageUrl || '').trim();
-  const safeFilename = String(req.query.filename || 'youtube_video.mp4').replace(/[^a-zA-Z0-9._-]/g, '_');
+// Step 1 API: Prepares & merges video/audio on server (bypasses IP locks)
+app.post('/api/prepare-download', async (req, res) => {
+  const { directUrl, vUrl, aUrl, pageUrl, mode, filename } = req.body || {};
+  const safeFilename = String(filename || 'qr_studio_video.mp4')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/^_+|_+$/g, '') || 'qr_studio_video.mp4';
 
-  if (!ffmpegPath) {
-    return res.status(500).send('FFmpeg unavailable');
-  }
-
-  const tempOut = path.join(os.tmpdir(), `mux_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp4`);
+  const ext = path.extname(safeFilename) || (mode === 'audio' ? '.m4a' : '.mp4');
+  const tempOut = path.join(os.tmpdir(), `ready_${Date.now()}_${Math.random().toString(36).slice(2, 6)}${ext}`);
   const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-  const sendMergedFile = () => {
-    if (!fs.existsSync(tempOut)) {
-      if (!res.headersSent) return res.status(500).send('Merged file missing');
-      return;
-    }
-    // res.download natively HTTP Range (Pause/Resume) support karta hai
-    res.download(tempOut, safeFilename, () => {
+  try {
+    // Case A: HD Video + Audio FFmpeg Merge
+    if (vUrl && aUrl && ffmpegPath && /^https:\/\//i.test(vUrl) && /^https:\/\//i.test(aUrl)) {
+      const mergedOk = await new Promise((resolve) => {
+        const ffArgs = [
+          '-y',
+          '-user_agent', ua,
+          '-headers', 'Referer: https://www.youtube.com/\r\nOrigin: https://www.youtube.com\r\n',
+          '-reconnect', '1',
+          '-reconnect_streamed', '1',
+          '-reconnect_delay_max', '3',
+          '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
+          '-i', vUrl,
+          '-i', aUrl,
+          '-c:v', 'copy',
+          '-c:a', 'aac',
+          '-b:a', '192k',
+          '-movflags', '+faststart',
+          tempOut
+        ];
+        execFile(ffmpegPath, ffArgs, { timeout: 60000, maxBuffer: 10 * 1024 * 1024 }, (err) => {
+          resolve(!err && fs.existsSync(tempOut) && fs.statSync(tempOut).size > 10000);
+        });
+      });
+
+      if (mergedOk) {
+        const fileId = registerReadyFile(tempOut, safeFilename);
+        return res.json({ ok: true, downloadUrl: `/api/fetch-ready/${fileId}`, filename: safeFilename });
+      }
       fs.unlink(tempOut, () => {});
-    });
-  };
-
-  const runYtDlpFallback = async () => {
-    if (!pageUrl || !/^https?:\/\//i.test(pageUrl)) {
-      if (!res.headersSent) return res.status(500).send('Download failed');
-      return;
-    }
-    const binPath = await ensureYtDlpBinary();
-    if (!binPath) {
-      if (!res.headersSent) return res.status(500).send('Downloader engine unavailable');
-      return;
     }
 
-    const ytArgs = [
-      '--no-warnings',
-      '--no-playlist',
-      '--no-check-certificates',
-      '--geo-bypass',
-      '--ffmpeg-location', ffmpegPath,
-      '-f', 'bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best',
-      '--merge-output-format', 'mp4',
-      '--postprocessor-args', 'ffmpeg:-c:v copy -c:a aac -b:a 192k -movflags +faststart',
-      '-o', tempOut,
-      pageUrl
-    ];
-
-    if (process.env.YT_COOKIES) {
-      const cookiePath = path.join(os.tmpdir(), 'yt_cookies.txt');
-      fs.writeFileSync(cookiePath, process.env.YT_COOKIES.replace(/\\n/g, '\n'));
-      ytArgs.unshift('--cookies', cookiePath);
-    }
-
-    execFile(binPath, ytArgs, { timeout: 120000, maxBuffer: 15 * 1024 * 1024 }, (ytErr) => {
-      if (ytErr || !fs.existsSync(tempOut)) {
+    // Case B: Direct CDN Download (Instagram, FB, Direct MP4, etc.)
+    if (directUrl && /^https?:\/\//i.test(directUrl)) {
+      try {
+        await downloadUrlToFile(directUrl, tempOut);
+        const fileId = registerReadyFile(tempOut, safeFilename);
+        return res.json({ ok: true, downloadUrl: `/api/fetch-ready/${fileId}`, filename: safeFilename });
+      } catch (cdnErr) {
         fs.unlink(tempOut, () => {});
-        if (!res.headersSent) return res.status(500).send('Video download failed. Try again.');
-        return;
       }
-      sendMergedFile();
-    });
-  };
-
-  if (/^https:\/\//i.test(videoUrl) && /^https:\/\//i.test(audioUrl)) {
-    try {
-      const vHost = new URL(videoUrl).hostname;
-      const aHost = new URL(audioUrl).hostname;
-      if (isBlockedHost(vHost) || isBlockedHost(aHost)) {
-        return res.status(403).send('Blocked host');
-      }
-    } catch (e) {
-      return res.status(400).send('Invalid stream URL');
     }
 
-    const ffArgs = [
-      '-y',
-      '-user_agent', ua,
-      '-headers', 'Referer: https://www.youtube.com/\r\nOrigin: https://www.youtube.com\r\n',
-      '-reconnect', '1',
-      '-reconnect_streamed', '1',
-      '-reconnect_delay_max', '5',
-      '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
-      '-i', videoUrl,
-      '-i', audioUrl,
-      '-c:v', 'copy',
-      '-c:a', 'aac',
-      '-b:a', '192k',
-      '-movflags', '+faststart',
-      tempOut
-    ];
+    // Case C: Automatic IP-Lock Bypass Fallback via yt-dlp
+    if (pageUrl && /^https?:\/\//i.test(pageUrl)) {
+      await runYtDlpToFile(pageUrl, mode || 'video', tempOut);
+      const fileId = registerReadyFile(tempOut, safeFilename);
+      return res.json({ ok: true, downloadUrl: `/api/fetch-ready/${fileId}`, filename: safeFilename });
+    }
 
-    execFile(ffmpegPath, ffArgs, { timeout: 90000, maxBuffer: 10 * 1024 * 1024 }, (err) => {
-      if (!err && fs.existsSync(tempOut) && fs.statSync(tempOut).size > 10000) {
-        return sendMergedFile();
-      }
-      fs.unlink(tempOut, () => {});
-      // Agar RapidAPI stream IP-locked (403) nikle to automatically yt-dlp se download karein
-      runYtDlpFallback();
+    return res.status(400).json({ error: 'Unable to fetch media stream. Make sure the link is public.' });
+  } catch (err) {
+    fs.unlink(tempOut, () => {});
+    return res.status(500).json({
+      error: 'Download preparation failed. YouTube may have rate-limited this video—please try again in a moment.'
     });
-  } else {
-    runYtDlpFallback();
   }
 });
 
-// Resumable Stream Proxy (HTTP Range / 206 Partial Content Support - Never Fails on Pause/Resume)
-app.get('/api/proxy-download', (req, res) => {
-  const targetUrl = String(req.query.url || '').trim();
-  const safeFilename = String(req.query.filename || 'qr_studio_video.mp4').replace(/[^a-zA-Z0-9._-]/g, '_');
-
-  if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
-    return res.status(400).send('Invalid download URL');
+// Step 2 API: Serves the prepared file with full HTTP Range (Pause/Resume) support
+app.get('/api/fetch-ready/:id', (req, res) => {
+  const id = String(req.params.id || '').replace(/[^a-zA-Z0-9_]/g, '');
+  const entry = readyDownloads.get(id);
+  if (!entry || !fs.existsSync(entry.filePath)) {
+    return res.status(404).send('Download link expired. Please click Download again.');
   }
-
-  const httpMod = require('http');
-  const httpsMod = require('https');
-
-  function streamWithRedirects(currentUrl, hops = 0) {
-    if (hops > 6) return res.status(502).send('Too many redirects');
-    let parsed;
-    try {
-      parsed = new URL(currentUrl);
-    } catch (e) {
-      return res.status(400).send('Invalid URL');
-    }
-    if (isBlockedHost(parsed.hostname)) return res.status(403).send('Blocked host');
-
-    const reqHeaders = {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      'Accept': '*/*',
-      'Accept-Encoding': 'identity',
-      'Referer': parsed.hostname.includes('instagram')
-        ? 'https://www.instagram.com/'
-        : parsed.hostname.includes('fbcdn') || parsed.hostname.includes('facebook')
-          ? 'https://www.facebook.com/'
-          : parsed.origin + '/'
-    };
-
-    // Browser ka Pause/Resume Range header aage forward karein
-    if (req.headers.range) {
-      reqHeaders['Range'] = req.headers.range;
-    }
-
-    const client = parsed.protocol === 'https:' ? httpsMod : httpMod;
-    const upstreamReq = client.get(currentUrl, { headers: reqHeaders }, (upstream) => {
-      if ([301, 302, 303, 307, 308].includes(upstream.statusCode) && upstream.headers.location) {
-        const nextUrl = new URL(upstream.headers.location, currentUrl).toString();
-        upstream.resume();
-        return streamWithRedirects(nextUrl, hops + 1);
-      }
-
-      if (upstream.statusCode && upstream.statusCode >= 400) {
-        upstream.resume();
-        return res.status(upstream.statusCode).send('Upstream media expired or blocked. Please fetch link again.');
-      }
-
-      const statusCode = upstream.statusCode === 206 ? 206 : 200;
-      res.status(statusCode);
-      res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-      res.setHeader('Content-Type', upstream.headers['content-type'] || 'application/octet-stream');
-      res.setHeader('Accept-Ranges', 'bytes');
-
-      if (upstream.headers['content-length']) {
-        res.setHeader('Content-Length', upstream.headers['content-length']);
-      }
-      if (upstream.headers['content-range']) {
-        res.setHeader('Content-Range', upstream.headers['content-range']);
-      }
-
-      req.on('close', () => {
-        upstream.destroy();
-      });
-
-      upstream.pipe(res);
-    });
-
-    upstreamReq.setTimeout(30000, () => {
-      upstreamReq.destroy();
-    });
-
-    upstreamReq.on('error', () => {
-      if (!res.headersSent) res.status(502).send('Stream connection interrupted');
-    });
-  }
-
-  streamWithRedirects(targetUrl);
+  res.download(entry.filePath, entry.filename);
 });
 
 // =========================================================================

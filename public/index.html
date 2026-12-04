@@ -3350,22 +3350,61 @@ async function startUniversalDownload() {
       thumbImg.classList.add('hidden');
     }
 
-  if (btnList) {
+ if (btnList) {
       data.items.forEach((item) => {
-        const a = document.createElement('a');
-        const rawTarget = item.proxyUrl || item.directUrl;
-        const targetUrl = item.useDirectOnly
-          ? `/api/proxy-download?url=${encodeURIComponent(rawTarget)}&filename=${encodeURIComponent(item.filename || 'video.mp4')}`
-          : rawTarget;
-        a.href = targetUrl;
-        a.setAttribute('download', item.filename || 'download');
-        a.className =
-          'px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm flex items-center justify-center gap-2 transition shadow-lg';
-        a.textContent = item.label || 'Download Now';
-        a.onclick = () => {
-          showToast(`Starting download: ${item.filename || 'media'}`, 'success');
-        };
-        btnList.appendChild(a);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.style.cssText = 'width:100%;border:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;padding:12px 16px;background:linear-gradient(135deg,#0f172a,#1e293b);color:#fff;text-decoration:none;border-radius:10px;font-weight:700;font-size:13px;';
+        const origHtml = `<span>${escapeHtml(item.label || 'Download File')}</span><i class="fa-solid fa-download"></i>`;
+        btn.innerHTML = origHtml;
+
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          btn.disabled = true;
+          btn.style.opacity = '0.75';
+          btn.innerHTML = `<span>Preparing & Merging Audio/Video...</span><i class="fa-solid fa-spinner fa-spin"></i>`;
+          if (errEl) errEl.style.display = 'none';
+
+          try {
+            const prepRes = await fetch('/api/prepare-download', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                directUrl: item.directUrl || '',
+                vUrl: item.vUrl || '',
+                aUrl: item.aUrl || '',
+                pageUrl: item.pageUrl || url,
+                mode: item.mode || mode,
+                filename: item.filename || 'video.mp4'
+              })
+            });
+
+            const prepData = await prepRes.json();
+            if (!prepRes.ok || !prepData.downloadUrl) {
+              throw new Error(prepData.error || 'Failed to prepare video download.');
+            }
+
+            const link = document.createElement('a');
+            link.href = prepData.downloadUrl;
+            link.setAttribute('download', prepData.filename || item.filename || 'video.mp4');
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+
+            btn.innerHTML = `<span>Download Started! Click to Download Again</span><i class="fa-solid fa-check"></i>`;
+          } catch (e) {
+            if (errEl) {
+              errEl.textContent = e.message || 'Download failed. Please try again.';
+              errEl.style.display = 'block';
+            }
+            btn.innerHTML = origHtml;
+          } finally {
+            btn.disabled = false;
+            btn.style.opacity = '1';
+          }
+        });
+
+        btnList.appendChild(btn);
       });
     }
 

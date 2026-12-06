@@ -1865,6 +1865,7 @@
     let selectedGeneratorFile = null;
     let selectedGeneratorFileMeta = { pageCount: null, dimensions: null };
     let lastUploadedFileRecord = null;
+    let lastUploadedShareUrl = '';
 
     // Shared Viewer State
     let activeViewerRecord = null;
@@ -1887,14 +1888,6 @@
     // =========================================================================
     // INITIALIZATION ON LOAD
     // =========================================================================
-    window.addEventListener('DOMContentLoaded', () => {
-      updateColorLabels();
-      setGeneratorType('file');
-      renderHistoryList();
-      setupDragAndDrop();
-      setupGeneratorFileDragAndDrop();
-      checkUrlForSharedFile();
-    });
     window.addEventListener('DOMContentLoaded', () => {
     updateColorLabels();
     setGeneratorType('file');
@@ -3458,7 +3451,16 @@ async function startUniversalDownload() {
 
           try {
             let handledInBrowser = false;
-
+            // 0. Instant Streaming Download via Server Proxy
+            if (item.proxyUrl) {
+              const link = document.createElement('a');
+              link.href = item.proxyUrl;
+              link.setAttribute('download', item.filename || 'video.mp4');
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+              handledInBrowser = true;
+            }
             const triggerNativeDirectSave = (directUrl, fname) => {
               const link = document.createElement('a');
               link.href = directUrl;

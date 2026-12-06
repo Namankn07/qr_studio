@@ -677,7 +677,6 @@ const ytArgs = [
     '--geo-bypass',
     '--force-ipv4',
     '--js-runtimes', 'node',
-    '--extractor-args', 'youtube:player_client=tv,mweb,android',
     '-o', destPath
   ];
 
@@ -695,9 +694,10 @@ if (isAudio) {
     );
   }
 
-  if (process.env.YT_COOKIES) {
+if (process.env.YT_COOKIES) {
     const cookiePath = path.join(os.tmpdir(), 'yt_cookies.txt');
-    fs.writeFileSync(cookiePath, process.env.YT_COOKIES.replace(/\\n/g, '\n'));
+    const fixedCookies = process.env.YT_COOKIES.replace(/\\n/g, '\n').trim() + '\n';
+    fs.writeFileSync(cookiePath, fixedCookies, 'utf8');
     ytArgs.push('--cookies', cookiePath);
   }
 
@@ -1013,12 +1013,13 @@ app.post('/api/prepare-download', async (req, res) => {
     }
 
     return res.status(400).json({ error: 'Unable to fetch media stream. Make sure the link is public.' });
-  } catch (err) {
-    fs.unlink(tempOut, () => {});
-    return res.status(500).json({
-      error: 'Download preparation failed. YouTube may have rate-limited this video—please try again in a moment.'
-    });
-  }
+} catch (err) {
+      const rawErr = String(err && err.message ? err.message : err || '');
+      const cleanReason = rawErr.split('\n').filter(Boolean).slice(-2).join(' | ').slice(0, 180);
+      return res.status(502).json({
+        error: `Download failed: ${cleanReason || 'YouTube blocked request. Check YT_COOKIES on Render.'}`
+      });
+    }
 });
 
 // Direct Streaming Proxy (Bypasses CORS & Referer 403 blocks with Range/Resume support)

@@ -3542,9 +3542,12 @@ async function startUniversalDownload() {
                 })
               });
 
-              const prepData = await prepRes.json();
-              if (!prepRes.ok || !prepData.downloadUrl) {
-                throw new Error(prepData.error || 'Failed to prepare video download.');
+              const rawText = await prepRes.text();
+              let prepData = {};
+              try {
+                prepData = rawText ? JSON.parse(rawText) : {};
+              } catch {
+                throw new Error('Server busy or waking up. Please tap Download again.');
               }
 
               const link = document.createElement('a');

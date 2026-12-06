@@ -677,20 +677,27 @@ const ytArgs = [
     '--geo-bypass',
     '--force-ipv4',
     '--js-runtimes', 'node',
+    '--max-filesize', '300M',
     '-o', destPath
   ];
+
+  const rawCookies = (process.env.YT_COOKIES || '').replace(/\\n/g, '\n').trim();
+  if (rawCookies.includes('youtube.com') && rawCookies.includes('\t')) {
+    const cookiePath = path.join(os.tmpdir(), `yt_cookies_${Date.now()}.txt`);
+    fs.writeFileSync(cookiePath, rawCookies + '\n', 'utf8');
+    ytArgs.push('--cookies', cookiePath);
+  }
 
   if (ffmpegPath) {
     ytArgs.push('--ffmpeg-location', ffmpegPath);
   }
 
-if (isAudio) {
+  if (isAudio) {
     ytArgs.push('-f', 'bestaudio[ext=m4a]/bestaudio/best');
   } else {
     ytArgs.push(
-      '-f', 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[ext=mp4]/best',
-      '--merge-output-format', 'mp4',
-      '--postprocessor-args', 'ffmpeg:-c:v copy -c:a aac -b:a 192k -movflags +faststart'
+      '-f', 'best[height<=720][ext=mp4]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+      '--merge-output-format', 'mp4'
     );
   }
 

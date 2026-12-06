@@ -691,9 +691,11 @@ async function runYtDlpToFile(pageUrl, mode, destPath) {
     ytArgs.push('-f', 'bestaudio[ext=m4a]/bestaudio/best');
   } else {
     ytArgs.push(
-      '-f', 'bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best',
-      '--merge-output-format', 'mp4',
-      '--postprocessor-args', 'ffmpeg:-c:v copy -c:a aac -b:a 192k -movflags +faststart'
+      '-f', mode === 'audio'
+        ? 'bestaudio[ext=m4a]/bestaudio/best'
+        : 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
+      '--merge-output-format', mode === 'audio' ? 'm4a' : 'mp4',
+      '--postprocessor-args', 'ffmpeg:-c:v copy -c:a aac -b:a 192k -movflags +faststart',
     );
   }
 
@@ -757,11 +759,17 @@ app.post('/api/merge-blobs', (req, res) => {
         [vTemp, aTemp, outTemp].forEach((f) => fs.unlink(f, () => {}));
       };
 
-      const ff = spawn(ffmpegPath, [
-        '-y', '-i', vTemp, '-i', aTemp,
-        '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
-        '-movflags', '+faststart', outTemp
-      ]);
+      const ffArgs = [
+      '-y',
+      '-i', videoPath,
+      '-i', audioPath,
+      '-c:v', 'copy',
+      '-c:a', 'aac',
+      '-b:a', '192k',
+      '-shortest',
+      '-movflags', '+faststart',
+      outPath
+    ];
 
       ff.on('close', (code) => {
         if (code !== 0 || !fs.existsSync(outTemp)) {
@@ -837,17 +845,30 @@ app.post('/api/universal-download', async (req, res) => {
       return res.json(socialResult);
     }
 
-    // 3. Fast Free YouTube Mirrors (Piped & Invidious)
+    // 3. Fast Free YouTube Mirrors (Sirf Audio-Muxed ya Mergeable Streams)
     const ytId = extractYouTubeId(cleanUrl);
     if (ytId) {
       const ytUnblocked = await extractYouTubeUnblocked(ytId, mode || 'video');
       if (ytUnblocked && ytUnblocked.items && ytUnblocked.items.length > 0) {
-        ytUnblocked.items = ytUnblocked.items.map((it) => ({
-          ...it,
-          pageUrl: cleanUrl,
-          mode: mode || 'video'
-        }));
-        return res.json(ytUnblocked);
+        const validItems = ytUnblocked.items
+          .filter((it) => {
+            if ((mode || 'video') === 'audio') return true;
+            // Agar alag audioUrl hai toh merge hoga (valid), warna sirf muxed stream rakhein
+            if (it.videoUrl && it.audioUrl) return true;
+            return !it.videoOnly && !/no audio|video[- ]only/i.test(it.label || '');
+          })
+          .map((it) => ({
+            ...it,
+            // Agar split video+audio hai toh proxyUrl hata dein taaki FFmpeg dono ko merge kare
+            proxyUrl: (it.videoUrl && it.audioUrl) ? '' : (it.proxyUrl || ''),
+            pageUrl: cleanUrl,
+            mode: mode || 'video'
+          }));
+
+        if (validItems.length > 0) {
+          ytUnblocked.items = validItems;
+          return res.json(ytUnblocked);
+        }
       }
     }
 

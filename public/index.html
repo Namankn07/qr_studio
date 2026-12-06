@@ -3158,30 +3158,37 @@ async function extractFromUserBrowser(rawUrl, mode) {
   }
   const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
 
-  // 1. YouTube via User's Browser IP (All mirrors checked in parallel within 3.5s)
+  // 1. YouTube via User's Phone/Browser IP (Piped + Invidious Mirrors)
   const ytMatch = parsed.href.match(
     /(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/|v\/|live\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/
   );
   if (ytMatch) {
     const videoId = ytMatch[1];
+
     const pipedMirrors = [
       'https://pipedapi.kavin.rocks',
       'https://pipedapi.adminforge.de',
       'https://api.piped.private.coffee',
       'https://pipedapi.drgns.space',
-      'https://pipedapi.nosebs.ru',
-      'https://piped-api.garudalinux.org'
+      'https://pipedapi.nosebs.ru'
     ];
 
-    const checkMirror = async (api) => {
+    const invidiousMirrors = [
+      'https://inv.nadeko.net',
+      'https://invidious.nerdvpn.de',
+      'https://yewtu.be'
+    ];
+
+    const checkPiped = async (api) => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3500);
+      const timer = setTimeout(() => controller.abort(), 6500);
       try {
         const res = await fetch(`${api}/streams/${videoId}`, { signal: controller.signal });
         clearTimeout(timer);
         if (!res.ok) throw new Error('Mirror failed');
         const data = await res.json();
         const title = (data.title || 'YouTube Video').slice(0, 100);
+        const safeTitle = title.replace(/[^a-zA-Z0-9_-]/g, '_') || 'youtube_video';
         const items = [];
 
         if (mode === 'audio') {
@@ -3191,7 +3198,7 @@ async function extractFromUserBrowser(rawUrl, mode) {
           if (audios[0]) {
             items.push({
               label: `Download Audio (${Math.round((audios[0].bitrate || 128000) / 1000)}kbps M4A)`,
-              filename: `${title.replace(/[^a-zA-Z0-9_-]/g, '_')}.m4a`,
+              filename: `${safeTitle}.m4a`,
               directUrl: audios[0].url,
               useDirectOnly: true
             });
@@ -3207,7 +3214,7 @@ async function extractFromUserBrowser(rawUrl, mode) {
             seen.add(q);
             items.push({
               label: `Download Video (${q} MP4)`,
-              filename: `${title.replace(/[^a-zA-Z0-9_-]/g, '_')}_${q}.mp4`,
+              filename: `${safeTitle}_${q}.mp4`,
               directUrl: v.url,
               useDirectOnly: true
             });
@@ -3228,8 +3235,64 @@ async function extractFromUserBrowser(rawUrl, mode) {
       }
     };
 
+    const checkInvidious = async (api) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6500);
+      try {
+        const res = await fetch(`${api}/api/v1/videos/${videoId}`, { signal: controller.signal });
+        clearTimeout(timer);
+        if (!res.ok) throw new Error('Invidious failed');
+        const data = await res.json();
+        const title = (data.title || 'YouTube Video').slice(0, 100);
+        const safeTitle = title.replace(/[^a-zA-Z0-9_-]/g, '_') || 'youtube_video';
+        const items = [];
+
+        if (mode === 'audio') {
+          const audios = (data.adaptiveFormats || [])
+            .filter((f) => f.url && String(f.type || '').startsWith('audio/'))
+            .sort((a, b) => parseInt(b.bitrate || '0', 10) - parseInt(a.bitrate || '0', 10));
+          if (audios[0]) {
+            items.push({
+              label: `Download Audio (${Math.round(parseInt(audios[0].bitrate || '128000', 10) / 1000)}kbps M4A)`,
+              filename: `${safeTitle}.m4a`,
+              directUrl: audios[0].url,
+              useDirectOnly: true
+            });
+          }
+        } else {
+          const formats = (data.formatStreams || [])
+            .filter((f) => f.url && /^https?:/.test(f.url))
+            .sort((a, b) => parseInt(b.qualityLabel || '0', 10) - parseInt(a.qualityLabel || '0', 10));
+          for (const f of formats) {
+            const q = f.qualityLabel || 'MP4';
+            items.push({
+              label: `Download Video (${q} MP4)`,
+              filename: `${safeTitle}_${q}.mp4`,
+              directUrl: f.url,
+              useDirectOnly: true
+            });
+            if (items.length >= 2) break;
+          }
+        }
+
+        if (items.length === 0) throw new Error('No invidious streams');
+        return {
+          platform: 'YouTube',
+          title,
+          thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          items
+        };
+      } catch (err) {
+        clearTimeout(timer);
+        throw err;
+      }
+    };
+
     try {
-      return await Promise.any(pipedMirrors.map(checkMirror));
+      return await Promise.any([
+        ...pipedMirrors.map(checkPiped),
+        ...invidiousMirrors.map(checkInvidious)
+      ]);
     } catch (e) {}
   }
 
@@ -3285,7 +3348,6 @@ async function extractFromUserBrowser(rawUrl, mode) {
 
   return null;
 }
-
 async function startUniversalDownload() {
   const urlInput = document.getElementById('dl-url-input');
   const rawInput = ((urlInput && urlInput.value) || '').trim();

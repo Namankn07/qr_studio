@@ -670,16 +670,14 @@ async function runYtDlpToFile(pageUrl, mode, destPath) {
   const binPath = await getYtDlpPath();
   const isAudio = mode === 'audio';
 
-  const ytArgs = [
+const ytArgs = [
     '--no-warnings',
     '--no-playlist',
     '--no-check-certificates',
     '--geo-bypass',
     '--force-ipv4',
-    '--js-runtimes',
-      'node',
-      '--extractor-args',
-      'youtube:player_client=tv,mweb,android', 'youtube:player_client=android,tv_embedded,web',
+    '--js-runtimes', 'node',
+    '--extractor-args', 'youtube:player_client=tv,mweb,android',
     '-o', destPath
   ];
 
@@ -687,15 +685,13 @@ async function runYtDlpToFile(pageUrl, mode, destPath) {
     ytArgs.push('--ffmpeg-location', ffmpegPath);
   }
 
-  if (isAudio) {
+if (isAudio) {
     ytArgs.push('-f', 'bestaudio[ext=m4a]/bestaudio/best');
   } else {
     ytArgs.push(
-      '-f', mode === 'audio'
-        ? 'bestaudio[ext=m4a]/bestaudio/best'
-        : 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
-      '--merge-output-format', mode === 'audio' ? 'm4a' : 'mp4',
-      '--postprocessor-args', 'ffmpeg:-c:v copy -c:a aac -b:a 192k -movflags +faststart',
+      '-f', 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[ext=mp4]/best',
+      '--merge-output-format', 'mp4',
+      '--postprocessor-args', 'ffmpeg:-c:v copy -c:a aac -b:a 192k -movflags +faststart'
     );
   }
 
@@ -845,31 +841,22 @@ app.post('/api/universal-download', async (req, res) => {
       return res.json(socialResult);
     }
 
-    // 3. Fast Free YouTube Mirrors (Sirf Audio-Muxed ya Mergeable Streams)
+    // 3. YouTube -> Direct Render yt-dlp + FFmpeg Engine (IP-locked 403 mirror links se bachne ke liye)
     const ytId = extractYouTubeId(cleanUrl);
     if (ytId) {
-      const ytUnblocked = await extractYouTubeUnblocked(ytId, mode || 'video');
-      if (ytUnblocked && ytUnblocked.items && ytUnblocked.items.length > 0) {
-        const validItems = ytUnblocked.items
-          .filter((it) => {
-            if ((mode || 'video') === 'audio') return true;
-            // Agar alag audioUrl hai toh merge hoga (valid), warna sirf muxed stream rakhein
-            if (it.videoUrl && it.audioUrl) return true;
-            return !it.videoOnly && !/no audio|video[- ]only/i.test(it.label || '');
-          })
-          .map((it) => ({
-            ...it,
-            // Agar split video+audio hai toh proxyUrl hata dein taaki FFmpeg dono ko merge kare
-            proxyUrl: (it.videoUrl && it.audioUrl) ? '' : (it.proxyUrl || ''),
-            pageUrl: cleanUrl,
-            mode: mode || 'video'
-          }));
-
-        if (validItems.length > 0) {
-          ytUnblocked.items = validItems;
-          return res.json(ytUnblocked);
-        }
-      }
+      return res.json({
+        platform: 'YouTube',
+        title: 'YouTube Video Ready',
+        thumbnail: `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`,
+        items: [{
+          label: mode === 'audio' ? 'Download High-Quality Audio (M4A)' : 'Download Video (HD MP4 + Audio)',
+          filename: `youtube_${ytId}.${mode === 'audio' ? 'm4a' : 'mp4'}`,
+          directUrl: '',
+          proxyUrl: '',
+          pageUrl: cleanUrl,
+          mode: mode || 'video'
+        }]
+      });
     }
 
     // 4. Optional RapidAPI Backup (Sirf tab chalega jab key set ho, missing hone par crash nahi karega)
